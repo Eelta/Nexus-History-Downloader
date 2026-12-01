@@ -558,13 +558,16 @@ class ProgressTracker:
             "finished_at": None,
         }
 
-    async def reset(self, total: int):
+    async def start(self, stage: str, total: int = 0):
         async with self.lock:
             self.state = {
                 "running": True, "total": total, "done": 0, "current": "",
                 "errors": [], "started_at": time.time(),
-                "finished_at": None, "stage": "fetching",
+                "finished_at": None, "stage": stage,
             }
+
+    async def reset(self, total: int):
+        await self.start("fetching", total)
 
     async def stage(self, name: str):
         """Mark the current phase AND flip running=True immediately: the
@@ -615,7 +618,7 @@ class NexusScraper:
         self._sem: asyncio.Semaphore | None = None
         self.filter_removed = 0   # mods dropped by the update-since-download rule
 
-    def _load_scan_cache(self):
+    def _read_scan_cache(self):
         global TZ_OFFSET_MIN
         p = config.SCAN_CACHE_FILE
         if not p.is_file():
@@ -631,9 +634,20 @@ class NexusScraper:
                 return None
             TZ_OFFSET_MIN = offset
             # 无时间缓存：是否重扫由 force 决定（每次启动/手动刷新都强制重扫）
-            return data.get("items") or None
+            return data if data.get("items") else None
         except Exception:
             return None
+
+    def _load_scan_cache(self):
+        data = self._read_scan_cache()
+        return data["items"] if data else None
+
+    def cached_results(self):
+        data = self._read_scan_cache()
+        if data is None:
+            return None
+        fetched_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data["fetched_at"]))
+        return self._results_from_history(data["items"]), fetched_at
 
     def _save_scan_cache(self, items) -> None:
         config.ensure_dirs()
@@ -646,12 +660,15 @@ class NexusScraper:
         })
 
     # ------------------------------------------------------------- pipeline
-    async def run(self, playwright, force_refresh: bool = False) -> list[dict]:
+    async def run(self, playwright, force_refresh: bool = False,
+                  *, context: BrowserContext | None = None) -> list[dict]:
         """精简模式: 只产出 名称/链接/更新时间/下载时间 (全部来自历史表格
         一次扫描), 不抓文件、不抓更新日志, 也没有每模组的完整爬取阶段."""
-        browser = context = None
+        browser = None
         try:
-            browser, context = await self.sm.get_or_create(playwright)
+            if context is None:
+                browser, context = await self.sm.get_or_create(playwright)
+            await self.progress.stage("collecting_history")
             items = self._load_scan_cache()
             if items is None or force_refresh:
                 items = await self._collect_history(context)
@@ -663,22 +680,20 @@ class NexusScraper:
             else:
                 log.info("using cached history scan (%d skyrim entries)",
                          len(items))
-            items, removed_light = light_filter_items(items)
-            self.filter_removed = removed_light
-            if removed_light:
-                log.info("light filter: kept %d / removed %d",
-                         len(items), removed_light)
-            results = [self._slim_entry(it) for it in items]
-            results.sort(
-                key=lambda m: (m.get("updated_at") or "") or "0000",
-                reverse=True,
-            )
+            results = self._results_from_history(items)
             await self.progress.reset(len(results))
             await self.progress.finish()
             return results
         finally:
             if browser is not None:
                 await browser.close()
+
+    def _results_from_history(self, items: list[dict]) -> list[dict]:
+        items, self.filter_removed = light_filter_items(items)
+        log.info("light filter: kept %d / removed %d", len(items), self.filter_removed)
+        results = [self._slim_entry(it) for it in items]
+        results.sort(key=lambda mod: mod.get("updated_at") or "", reverse=True)
+        return results
 
     def _slim_entry(self, item: dict) -> dict:
         """历史表格行 -> 精简模组条目（不发起任何额外请求）。"""

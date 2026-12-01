@@ -60,6 +60,23 @@ async function main() {
   await [...timers.values()][0]();
   assert.equal(notices.length, 0, 'Waiting for a running retry must survive a stale error');
   assert(state.pollTimer, 'The running job should be monitored');
+
+  notices.length = 0;
+  status = {auth: true, cached_results: true, last_refresh: '2026-11-30 11:21:30',
+    refresh_version: 9, job: {running: true, stage: 'verifying_session'}};
+  await scope.refreshStatus(true);
+  assert.match(element('refreshChip').textContent, /^缓存/);
+  assert.equal(element('progressText').textContent, '正在验证后台会话');
+
+  status = {...status, job: {running: true, stage: 'collecting_history', current: '加载下载历史'},
+    login: {state: 'saved'}, refresh_error: 'previous failure'};
+  await scope.refreshStatus(true);
+  assert.equal(element('progressText').textContent, '加载下载历史');
+  assert.equal(notices.length, 0);
+
+  status = {...status, job: {running: false}, login: {state: 'done'}, refresh_error: 'history scripts HTTP 403'};
+  await scope.refreshStatus(true);
+  assert.match(notices.at(-1), /^刷新失败.*403/);
   console.log('PASS status polling: retry errors, fast completion and post-login results');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

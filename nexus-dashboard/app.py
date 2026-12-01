@@ -50,6 +50,7 @@ class AppState:
     def __init__(self) -> None:
         self.mods: list[dict] = []
         self.last_refresh: str | None = None
+        self.cached_results = False
         self.refresh_version = 0   # 每次成功扫描 +1：前端据此可靠感知“有新结果”
         self.refresh_error: str | None = None
         self.progress = ProgressTracker()
@@ -129,6 +130,15 @@ def runner() -> NexusScraper:
     return NexusScraper(session_manager, max_history=config.DEFAULT_MAX_HISTORY,
                         progress=state.progress)
 
+def _apply_scan_results(mods: list[dict], collector: NexusScraper, refreshed_at: str):
+    state.mods = mods
+    state.last_refresh = refreshed_at
+    state.filter_stats = {
+        "game": config.TARGET_GAME,
+        "kept": len(mods),
+        "removed_old_downloads": collector.filter_removed,
+    }
+
 
 # ------------------------------------------------------------- background jobs
 
@@ -152,79 +162,62 @@ async def _start_refresh(force: bool = False) -> bool:
         state.refresh_force = state.refresh_force or force
         log.info("refresh already running - reusing it (no cancel)")
         return False
-    # Capture this dependency before scheduling: login may finish before the
-    # refresh task gets its first turn. The login itself must never wait on a
-    # refresh that is waiting for that same login.
-    caller = asyncio.current_task()
     login = state.login_task
-    if login is caller or (login is not None and login.done()):
+    if login is not None and login.done():
         login = None
     state.refresh_force = force
     state.refresh_waiting_for_login = login
     # A retry has its own outcome. Keeping the previous error here makes
     # the UI report failure (and stop waiting) while the new scan is running.
     state.refresh_error = None
-    state.refresh_task = asyncio.create_task(_refresh_when_ready(login, caller))
+    state.refresh_task = asyncio.create_task(_refresh_when_ready(login))
     return True
 
 
-async def _refresh_when_ready(login: asyncio.Task | None,
-                              caller: asyncio.Task | None) -> None:
+async def _refresh_when_ready(login: asyncio.Task | None) -> None:
     try:
         # A login could also have started after the refresh was scheduled.
         latest = state.login_task
-        if login is None and latest is not None and latest is not caller and not latest.done():
+        if login is None and latest is not None and not latest.done():
             login = latest
         while login is not None:
             state.refresh_waiting_for_login = login
             succeeded = await asyncio.shield(login)
             latest = state.login_task
-            if latest is not None and latest is not login and latest is not caller:
+            if latest is not None and latest is not login:
                 login = latest
                 continue
             if not succeeded:
                 state.refresh_error = state.login_status.get("message") or "登录未完成，未刷新"
-                return
-            # Always collect with the newly saved session, bypassing scan cache.
-            state.refresh_force = True
-            break
-        state.refresh_waiting_for_login = None
+            # The login job already scanned using its browser context.
+            return
         await refresh_job(force=state.refresh_force)
     finally:
         state.refresh_waiting_for_login = None
 
 
-async def _refresh_after_login() -> None:
+async def _refresh_after_login(context) -> None:
     old = state.refresh_task
-    if old is not None and not old.done():
-        if state.refresh_waiting_for_login is not None:
-            state.refresh_force = True
-            return
+    if old is not None and not old.done() and state.refresh_waiting_for_login is None:
         # Let an already running scan finish, then refresh with the new session.
         await asyncio.shield(old)
-    await _start_refresh(force=True)
+    state.refresh_error = None
+    await refresh_job(force=True, context=context)
 
 
-async def refresh_job(force: bool = False) -> None:
-    me = asyncio.current_task()
-    other = state.refresh_task
-    if other is not None and other is not me and not other.done():
-        log.info("another refresh job is running - this one exits")
-        return
+async def refresh_job(force: bool = False, context=None) -> None:
     try:
-        await state.progress.stage("collecting_history")
-        async with async_playwright() as pw:
-            sc = runner()
-            mods = await sc.run(pw, force_refresh=force)
+        sc = runner()
+        await state.progress.start("verifying_session" if context is None else "collecting_history")
+        if context is None:
+            async with async_playwright() as pw:
+                mods = await sc.run(pw, force_refresh=force)
+        else:
+            mods = await sc.run(None, force_refresh=force, context=context)
         # A successful scan may have no outstanding updates. Collection
         # failures raise instead, so only that exception path keeps old data.
-        state.mods = mods
-        state.filter_stats = {
-            "game": config.TARGET_GAME,
-            "kept": len(mods),
-            "removed_old_downloads": sc.filter_removed,
-        }
-        state.last_refresh = time.strftime("%Y-%m-%d %H:%M:%S")
+        _apply_scan_results(mods, sc, time.strftime("%Y-%m-%d %H:%M:%S"))
+        state.cached_results = False
         state.refresh_version += 1
         state.refresh_error = None
     except Exception as exc:
@@ -239,24 +232,29 @@ async def profile_job() -> bool:
         "state": "waiting",
         "message": "已用浏览器资料打开窗口；若窗口空白，请手动打开 https://www.nexusmods.com/ 登录，完成后自动继续",
     }
-    count: int | None = None
+    saved = False
     try:
         async with async_playwright() as pw:
-            count = await session_manager.login_with_real_profile(pw)
-        state.login_status = {
-            "state": "done",
-            "message": f"已保存你的真实浏览器会话（{count or 0} 个 Cookie），开始自动抓取…",
-        }
-        await _refresh_after_login()
-        return True
+            async with session_manager.login_with_real_profile(pw) as (count, context):
+                saved = True
+                state.login_status = {
+                    "state": "saved",
+                    "message": f"已保存 N 网会话（{count} 个 Cookie），正在读取下载历史…",
+                }
+                await _refresh_after_login(context)
     except asyncio.CancelledError:
         if state.login_task is asyncio.current_task():
             state.login_status = {"state": "idle", "message": "已取消"}
         raise
     except Exception as exc:
-        log.exception("real-profile login failed")
-        state.login_status = {"state": "error", "message": str(exc)}
-        return False
+        if not saved:
+            log.exception("real-profile login failed")
+            state.login_status = {"state": "error", "message": str(exc)}
+            return False
+        log.exception("post-login processing failed")
+        state.refresh_error = str(exc)
+    state.login_status = {"state": "done", "message": "N 网会话已保存"}
+    return True
 
 
 # ------------------------------------------------------------------ fastapi
@@ -279,6 +277,16 @@ async def _watch_mo2_downloads():
 
 @asynccontextmanager
 async def lifespan(app):
+    if not DEMO_MODE and state.last_refresh is None and session_manager.has_session():
+        collector = runner()
+        try:
+            cached = collector.cached_results()
+            if cached is not None:
+                mods, refreshed_at = cached
+                _apply_scan_results(mods, collector, refreshed_at)
+                state.cached_results = True
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            log.warning("could not restore cached scan results", exc_info=True)
     watcher = asyncio.create_task(_watch_mo2_downloads())
     try:
         yield
@@ -320,7 +328,9 @@ async def status():
     snap = state.progress.snapshot()
     # 僵尸任务自愈：进程崩溃/取消后偶发 running=True 残留，这里回收
     task_alive = state.refresh_task is not None and not state.refresh_task.done()
-    if snap["running"] and not task_alive and not DEMO_MODE:
+    login_scanning = (state.login_status["state"] == "saved"
+                      and state.login_task is not None and not state.login_task.done())
+    if snap["running"] and not (task_alive or login_scanning) and not DEMO_MODE:
         log.warning("healing zombie refresh state (running=True but no task)")
         await state.progress.finish()
         snap = state.progress.snapshot()
@@ -331,6 +341,7 @@ async def status():
         "job": snap,
         "mods_count": len(state.mods),
         "last_refresh": state.last_refresh,
+        "cached_results": state.cached_results,
         "refresh_version": state.refresh_version,
         "refresh_error": state.refresh_error,
         "filter_stats": state.filter_stats,

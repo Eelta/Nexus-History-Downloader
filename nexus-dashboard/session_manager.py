@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
 import config
@@ -262,7 +263,7 @@ class SessionManager:
         if self._verification_problem == "login_required":
             raise RuntimeError("请在仪表盘点击「登录」重新登录 N 网。")
         if self._verification_problem == "challenge":
-            raise RuntimeError("N 网需要浏览器验证，请点击「登录」完成验证；原登录信息已保留。")
+            raise RuntimeError("N 网要求后台扫描通过浏览器验证。可点击「重新登录」，在浏览器中完成验证后读取历史。")
         raise RuntimeError("N 网页面未完整加载，请稍后重试；原登录信息已保留。")
 
     # ------------------------------------------- real-browser-profile login
@@ -348,18 +349,16 @@ class SessionManager:
             pass
         return page
 
-    async def login_with_real_profile(self, playwright,
-                                      max_wait_minutes: int = 8) -> int | None:
+    @asynccontextmanager
+    async def login_with_real_profile(self, playwright, max_wait_minutes: int = 8):
         """One-click automation: open the user's OWN Edge/Chrome profile.
 
         The profile already carries the real cookies / Cloudflare clearance
         / UA, so the login window looks and behaves like their normal
         browser.  If they are already logged in, zero manual steps happen.
         After the session is confirmed, ONLY Nexus cookies/localStorage + UA are
-        persisted (privacy: no other site cookies, no passwords), then the
-        profile is released and later runs reuse the saved session.
-
-        Returns the number of persisted cookies (or None).
+        persisted. Keep the verified context open for the immediate history
+        scan. Later background scans reuse the saved session.
         """
         candidates = self._profile_dirs()
         if not candidates:
@@ -457,10 +456,9 @@ class SessionManager:
                         "若窗口一直空白且手动打开 nexusmods.com 也无效，"
                         "请把 cache/app.log 与 cache/login-debug.png 提供给开发者。"
                     )
-            # login confirmed: settle for redirect cookies, then close the
-            # window automatically right after the session is saved
+            # Allow redirects to settle before saving storage.
             await page.wait_for_timeout(2500)
-            log.info("login detected - saving session, window will close")
+            log.info("login detected - saving session")
             ua = ""
             for p in context.pages:
                 try:
@@ -470,17 +468,13 @@ class SessionManager:
                     continue
             count = await self._save_session_from_context(
                 context, ua, "real-profile", browser_channel=channel)
-            log.info("saved nexus session from real profile (%d cookies) - "
-                     "closing window", count)
-            return count
+            log.info("saved nexus session from real profile (%d cookies)", count)
+            yield count, context
         finally:
-            # 登录成功后自动关闭浏览器窗口（含所有标签页）
             try:
-                for p in list(context.pages):
-                    await p.close()
-            except Exception:
-                pass
-            await context.close()
+                await context.close()
+            except Exception as exc:
+                log.warning("could not close login browser: %s", type(exc).__name__)
 
     async def _save_session_from_context(self, context, ua: str,
                                          source: str, browser_channel: str | None = None) -> int:

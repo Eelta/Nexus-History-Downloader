@@ -142,11 +142,14 @@ class ScriptedHistoryPage:
         return self.closed
 
     def on(self, name, callback):
-        self.handlers[name] = callback
+        self.handlers.setdefault(name, []).append(callback)
 
     def remove_listener(self, name, callback):
-        if self.handlers.get(name) is callback:
-            del self.handlers[name]
+        listeners = self.handlers.get(name, [])
+        if callback in listeners:
+            listeners.remove(callback)
+            if not listeners:
+                del self.handlers[name]
 
     async def content(self):
         return '<html><body>isolated fixture</body></html>'
@@ -184,6 +187,24 @@ class HistoryReadyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(history.HistoryNotReady):
             await history.open_history(page, attempts=3)
         self.assertEqual(sum(call[0] == 'reload' for call in page.calls), 2)
+
+    async def test_denied_core_script_ends_history_scan_without_reloading(self):
+        page = ScriptedHistoryPage([snapshot('loading')])
+        goto = page.goto
+
+        async def denied_script(url, **kwargs):
+            await goto(url, **kwargs)
+            response = SimpleNamespace(url='https://www.nexusmods.com/assets/dist/app-fixture.js',
+                status=403, request=SimpleNamespace(resource_type='script'))
+            for listener in page.handlers['response']:
+                listener(response)
+
+        page.goto = denied_script
+        with self.assertRaisesRegex(history.HistoryAssetsUnavailable, '403'):
+            await history.open_history(page)
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertFalse(any(call[0] == 'reload' for call in page.calls))
+        self.assertNotIn('response', page.handlers)
 
     async def test_explicit_zero_records_returns_empty_without_wait(self):
         empty = snapshot('empty', records=0, pages=0, fingerprint='No downloads found')
@@ -409,8 +430,9 @@ class HistoryCollectionTests(unittest.IsolatedAsyncioTestCase):
     async def publish_refresh(self, collector):
         """Execute the real refresh function without app import/startup side effects."""
         app_path = ROOT / 'nexus-dashboard' / 'app.py'
-        function = next(node for node in ast.parse(app_path.read_text(encoding='utf-8')).body
-                        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'refresh_job')
+        functions = [node for node in ast.parse(app_path.read_text(encoding='utf-8')).body
+                     if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+                     and node.name in ('refresh_job', '_apply_scan_results')]
         state = SimpleNamespace(mods=[{'mod_id':7, 'name':'Previously published mod'}],
             refresh_version=7, last_refresh='previous successful refresh',
             filter_stats={'game':config.TARGET_GAME, 'kept':1, 'removed_old_downloads':0},
@@ -424,8 +446,9 @@ class HistoryCollectionTests(unittest.IsolatedAsyncioTestCase):
 
         namespace = {'asyncio':asyncio, 'state':state, 'async_playwright':isolated_playwright,
             'runner':lambda:collector, 'config':config, 'log':MagicMock(),
+            'NexusScraper':scraper.NexusScraper,
             'time':SimpleNamespace(strftime=lambda _: 'new successful refresh')}
-        module = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
+        module = ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[]))
         exec(compile(module, str(app_path), 'exec'), namespace)
         await namespace['refresh_job'](force=True)
         return state, previous

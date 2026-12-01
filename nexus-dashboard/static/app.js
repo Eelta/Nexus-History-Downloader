@@ -244,7 +244,8 @@ async function refreshStatus(showNotice = true) {
   $("filterChip").textContent = fs && fs.game
     ? (fs.game === "skyrimspecialedition" ? "Skyrim SE" : fs.game)
     : "Skyrim SE";
-  $("refreshChip").textContent = st.demo ? "预览" : (st.last_refresh ? String(st.last_refresh).slice(5, 16) : "尚未刷新");
+  const refreshedAt = st.last_refresh ? String(st.last_refresh).slice(5, 16) : "尚未刷新";
+  $("refreshChip").textContent = st.demo ? "预览" : (st.cached_results ? "缓存 · " + refreshedAt : refreshedAt);
   $("refreshChip").title = st.last_refresh || "";
   $("demoBadge").classList.toggle("hidden", !st.demo);
 
@@ -254,7 +255,7 @@ async function refreshStatus(showNotice = true) {
   const inner = bar.querySelector(".progress-inner");
   if (state.jobRunning) {
     bar.classList.remove("hidden");
-    const { done, total, stage, started_at } = st.job;
+    const { done, total, stage, started_at, current } = st.job;
     if (total > 0) {
       // 有总量：实心进度 + 百分比
       inner.classList.remove("indet");
@@ -264,10 +265,12 @@ async function refreshStatus(showNotice = true) {
       inner.classList.add("indet");
       inner.style.width = "";
     }
-    let msg =
-      stage === "collecting_history"
-        ? `扫描中${total > 0 ? ` · ${done}/${total}` : ""}${started_at ? ` · ${elapsedSec("job:" + started_at, started_at)}s` : ""}`
-        : `处理中 · ${done}/${total}`;
+    let msg = `处理中 · ${done}/${total}`;
+    if (stage === "verifying_session" || stage === "collecting_history") {
+      msg = stage === "verifying_session" ? "正在验证后台会话"
+        : total > 0 ? `扫描下载历史 · ${done}/${total}` : current || "正在加载下载历史";
+      if (started_at) msg += ` · ${elapsedSec("job:" + started_at, started_at)}s`;
+    }
     // 预计剩余时间（按已完成的速度外推）
     if (stage !== "collecting_history" && total > 0 && done > 0 && started_at) {
       const elapsed = Date.now() / 1000 - started_at;
@@ -291,13 +294,14 @@ async function refreshStatus(showNotice = true) {
     stopPolling();
   }
 
-  if (st.refresh_error && !state.jobRunning) {
-    setNotice(`刷新失败: ${st.refresh_error}`);
-  } else if (showNotice && st.login &&
-             (st.login.state === "waiting" || st.login.state === "importing")) {
+  if (state.jobRunning) return;
+  if (showNotice && st.login &&
+             (st.login.state === "waiting" || st.login.state === "importing" || st.login.state === "saved")) {
     setNotice(st.login.message || "正在处理…");
   } else if (showNotice && st.login && st.login.state === "error") {
     setNotice(`登录流程出错: ${st.login.message}`);
+  } else if (st.refresh_error) {
+    setNotice(`刷新失败: ${st.refresh_error}`);
   } else if (showNotice) {
     hideNotice();
   }
@@ -462,31 +466,37 @@ function updateDiscardBtn() {
 
 /* 导入真实浏览器会话后的状态轮询 */
 function pollLoginImport() {
+  if (state.loginPollTimer) return;
   let rounds = 0;
-  const t = setInterval(async () => {
+  const stop = () => {
+    clearInterval(state.loginPollTimer);
+    state.loginPollTimer = null;
+  };
+  state.loginPollTimer = setInterval(async () => {
     rounds += 1;
     let st;
     try {
       st = await api("/api/status");
     } catch (e) {
-      clearInterval(t);
+      stop();
       setNotice(`查询导入状态失败: ${e.message}`);
       return;
     }
     const s = st.login ? st.login.state : "idle";
     if (s === "done") {
-      clearInterval(t);
-      setNotice("会话已保存，开始抓取");
+      stop();
       await refreshStatus(true);
       // Login's scan may already be finished before the import poll sees it.
       if (!state.jobRunning) await loadMods(true);
+    } else if (s === "saved") {
+      await refreshStatus(true);
     } else if (s === "error") {
-      clearInterval(t);
-      setNotice(`操作失败: ${st.login.message}`);
+      stop();
+      if (!st.job?.running) setNotice(`登录流程出错: ${st.login.message}`);
     } else if (s === "waiting" || s === "importing") {
-      setNotice(st.login.message || "处理中…");
+      if (!st.job?.running) setNotice(st.login.message || "处理中…");
     } else if (rounds > 30) {
-      clearInterval(t);
+      stop();
       setNotice("等待超时，请查看服务日志");
     }
   }, 2000);

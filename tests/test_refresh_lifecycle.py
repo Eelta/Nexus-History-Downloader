@@ -66,6 +66,8 @@ class RefreshLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.login_error = None
         self.login_calls = 0
         self.login_cancelled = False
+        self.login_context = object()
+        self.scan_contexts = []
         self.scan_started = [asyncio.Event() for _ in range(4)]
         self.scan_release = [asyncio.Event() for _ in range(4)]
         for event in self.scan_release:
@@ -82,6 +84,7 @@ class RefreshLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.playwright_entries += 1
             yield object()
 
+        @asynccontextmanager
         async def fake_login(_playwright):
             self.login_calls += 1
             self.login_started.set()
@@ -89,16 +92,18 @@ class RefreshLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await self.login_release.wait()
                 if self.login_error:
                     raise self.login_error
-                return 2
+                self.login_finished.set()
+                yield 2, self.login_context
             except asyncio.CancelledError:
                 self.login_cancelled = True
                 raise
             finally:
                 self.login_finished.set()
 
-        async def fake_scan(_playwright, *, force_refresh=False):
+        async def fake_scan(_playwright, *, force_refresh=False, context=None):
             index = len(self.scan_forces)
             self.scan_forces.append(force_refresh)
+            self.scan_contexts.append(context)
             self.active_scans += 1
             self.max_active_scans = max(self.max_active_scans, self.active_scans)
             self.scan_started[index].set()
@@ -244,6 +249,8 @@ class RefreshLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.scan_release[0].set()
         await self.settle()
         self.assertEqual(self.scan_forces, [False, True])
+        self.assertEqual(self.scan_contexts, [None, self.login_context])
+        self.assertEqual(self.playwright_entries, 2)
         self.assertEqual(self.max_active_scans, 1)
         self.assertEqual(self.scan_cancelled, [])
         self.assertFalse(self.login_cancelled)
@@ -339,6 +346,16 @@ class RefreshLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual(self.scan_forces, [True])
         self.assertFalse(self.state.progress.snapshot()["running"])
+
+    async def test_history_failure_preserves_saved_login_and_prior_results(self):
+        self.scan_errors[0] = RuntimeError("history assets rejected")
+        self.login_release.set()
+        await self.dashboard.auth_profile()
+        await self.settle()
+        self.assertEqual(self.state.login_status["state"], "done")
+        self.assertEqual(self.state.refresh_error, "history assets rejected")
+        self.assertFalse(self.state.progress.snapshot()["running"])
+        self.assert_previous_results_preserved()
 
 
 if __name__ == "__main__":
