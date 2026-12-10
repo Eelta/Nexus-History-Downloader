@@ -15,6 +15,7 @@ from unittest.mock import patch
 DASHBOARD_DIR = Path(__file__).resolve().parents[1] / "nexus-dashboard"
 sys.path.insert(0, str(DASHBOARD_DIR))
 import config
+from history_page import HistoryAssetsUnavailable
 
 
 class RefreshLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -338,6 +339,32 @@ class RefreshLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.refresh_error, "history did not finish loading")
         self.assertFalse(self.state.progress.snapshot()["running"])
         self.assert_previous_results_preserved()
+
+    async def test_startup_script_denial_falls_back_to_cache_until_manual_retry(self):
+        self.scan_errors[0] = HistoryAssetsUnavailable("history scripts HTTP 403")
+        self.scan_errors[1] = self.scan_errors[0]
+        await self.dashboard.refresh(force=True, startup=True)
+        await self.settle()
+        self.assertTrue(self.state.cached_results)
+        self.assertTrue(self.state.refresh_cache_fallback)
+        self.assertIn("403", self.state.refresh_error)
+        self.assert_previous_results_preserved()
+
+        await self.dashboard.refresh(force=True)
+        await self.settle()
+        self.assertFalse(self.state.refresh_cache_fallback)
+        self.assertIn("重新登录", self.state.refresh_error)
+        self.assert_previous_results_preserved()
+
+    async def test_startup_script_denial_without_cache_is_visible(self):
+        self.state.mods = []
+        self.state.last_refresh = None
+        self.scan_errors[0] = HistoryAssetsUnavailable("history scripts HTTP 403")
+        await self.dashboard.refresh(force=True, startup=True)
+        await self.settle()
+        self.assertFalse(self.state.cached_results)
+        self.assertFalse(self.state.refresh_cache_fallback)
+        self.assertIn("重新登录", self.state.refresh_error)
 
     async def test_login_alone_forces_refresh_even_with_stale_running_flag(self):
         self.state.progress.state["running"] = True

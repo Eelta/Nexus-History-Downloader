@@ -446,6 +446,7 @@ class HistoryCollectionTests(unittest.IsolatedAsyncioTestCase):
 
         namespace = {'asyncio':asyncio, 'state':state, 'async_playwright':isolated_playwright,
             'runner':lambda:collector, 'config':config, 'log':MagicMock(),
+            'HistoryAssetsUnavailable':history.HistoryAssetsUnavailable,
             'NexusScraper':scraper.NexusScraper,
             'time':SimpleNamespace(strftime=lambda _: 'new successful refresh')}
         module = ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[]))

@@ -221,10 +221,9 @@ function fmtCompact(iso) {
 }
 
 /* ------------------------------------------------------------------ status */
-async function refreshStatus(showNotice = true) {
-  let st;
+async function refreshStatus(showNotice = true, st) {
   try {
-    st = await api("/api/status");
+    st ??= await api("/api/status");
   } catch (e) {
     setNotice(`无法连接后端: ${e.message}`);
     return;
@@ -246,7 +245,8 @@ async function refreshStatus(showNotice = true) {
     : "Skyrim SE";
   const refreshedAt = st.last_refresh ? String(st.last_refresh).slice(5, 16) : "尚未刷新";
   $("refreshChip").textContent = st.demo ? "预览" : (st.cached_results ? "缓存 · " + refreshedAt : refreshedAt);
-  $("refreshChip").title = st.last_refresh || "";
+  $("refreshChip").title = st.refresh_cache_fallback
+    ? `${st.last_refresh}\n${st.refresh_error}` : st.last_refresh || "";
   $("demoBadge").classList.toggle("hidden", !st.demo);
 
   state.jobRunning = st.job && st.job.running;
@@ -300,7 +300,7 @@ async function refreshStatus(showNotice = true) {
     setNotice(st.login.message || "正在处理…");
   } else if (showNotice && st.login && st.login.state === "error") {
     setNotice(`登录流程出错: ${st.login.message}`);
-  } else if (st.refresh_error) {
+  } else if (st.refresh_error && !st.refresh_cache_fallback) {
     setNotice(`刷新失败: ${st.refresh_error}`);
   } else if (showNotice) {
     hideNotice();
@@ -702,7 +702,7 @@ function waitForJobStart(beforeRefresh = null, beforeVersion = null) {
     }
     if (st.refresh_error && !(st.job && st.job.running)) {
       clearInterval(t);
-      setNotice(`刷新失败: ${st.refresh_error}`);
+      await refreshStatus(true, st);
       return;
     }
     if (beforeVersion != null && st.refresh_version != null &&
@@ -724,7 +724,7 @@ function waitForJobStart(beforeRefresh = null, beforeVersion = null) {
   }, 1500);
 }
 
-async function startRefresh(force = false) {
+async function startRefresh(force = false, {startup = false} = {}) {
   // 若任务刚启动（10 秒内），只提示，不打断；超过则视为“重新开始抓取”
   let beforeRefresh = null;
   let beforeVersion = null;
@@ -744,12 +744,15 @@ async function startRefresh(force = false) {
   }
   $("btnRefresh").disabled = true;
   try {
-    const r = await api(`/api/refresh${force ? "?force=true" : ""}`, { method: "POST" });
+    const query = new URLSearchParams();
+    if (force) query.set("force", "true");
+    if (startup) query.set("startup", "true");
+    const r = await api(query.size ? `/api/refresh?${query}` : "/api/refresh", { method: "POST" });
     if (r.reused) {
       setNotice("扫描已在进行，无需重复刷新；完成后列表自动更新");
       return;
     }
-    setNotice("刷新任务已启动");
+    if (!startup) setNotice("刷新任务已启动");
     // 持续等待任务启动（旧任务收尾最长 15 秒）；任务可能在两次轮询间完成，
     // waitForJobStart 会对比 last_refresh，完成即自动刷新列表
     waitForJobStart(beforeRefresh, beforeVersion);
@@ -1782,7 +1785,7 @@ async function boot() {
   try {
     const st = await api("/api/status");
     if (!st.demo && st.auth && !(st.job && st.job.running)) {
-      await startRefresh(true);
+      await startRefresh(true, {startup: true});
     }
   } catch (e) {
     /* 后台未就绪时忽略，用户可手动点刷新 */

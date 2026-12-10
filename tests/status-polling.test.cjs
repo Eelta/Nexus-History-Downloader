@@ -75,8 +75,18 @@ async function main() {
   assert.equal(notices.length, 0);
 
   status = {...status, job: {running: false}, login: {state: 'done'}, refresh_error: 'history scripts HTTP 403'};
-  await scope.refreshStatus(true);
+  await [...timers.values()][0]();
   assert.match(notices.at(-1), /^刷新失败.*403/);
+  assert.equal(timers.size, 0);
+
+  notices.length = 0;
+  status = {...status, refresh_cache_fallback: true};
+  scope.waitForJobStart(null, 9);
+  await [...timers.values()][0]();
+  assert.equal(timers.size, 0, 'A startup scan that falls back to cache has finished');
+  assert.equal(notices.length, 0, 'A startup 403 with cache should appear on the cache status');
+  assert.match(element('refreshChip').textContent, /^缓存/);
+  assert.match(element('refreshChip').title, /403/);
   console.log('PASS status polling: retry errors, fast completion and post-login results');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

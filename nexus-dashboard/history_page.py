@@ -117,7 +117,7 @@ async def wait_history_ready(page, timeout=45, expected_page=None, previous=None
             if page_matches and changed:
                 return snapshot
         if denied_scripts:
-            raise HistoryAssetsUnavailable("N 网拒绝加载下载历史所需的网页脚本（HTTP 403）。请稍后刷新。")
+            raise HistoryAssetsUnavailable("N 网拒绝加载下载历史所需的网页脚本（HTTP 403）。")
         if time.monotonic() >= deadline:
             raise HistoryNotReady("历史页面未加载完成，已保留原记录")
         await asyncio.sleep(0.25)

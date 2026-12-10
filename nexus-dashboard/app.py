@@ -27,6 +27,7 @@ from playwright.async_api import async_playwright
 
 import config
 import takeover as takeover_mod
+from history_page import HistoryAssetsUnavailable
 from mo2 import MO2Manager, atomic_json, read_json
 from scraper import NexusScraper, ProgressTracker
 from session_manager import SessionManager
@@ -53,6 +54,7 @@ class AppState:
         self.cached_results = False
         self.refresh_version = 0   # 每次成功扫描 +1：前端据此可靠感知“有新结果”
         self.refresh_error: str | None = None
+        self.refresh_cache_fallback = False
         self.progress = ProgressTracker()
         self.refresh_task: asyncio.Task | None = None
         self.refresh_waiting_for_login: asyncio.Task | None = None
@@ -153,7 +155,7 @@ def _start_login() -> bool:
     return True
 
 
-async def _start_refresh(force: bool = False) -> bool:
+async def _start_refresh(force: bool = False, *, startup: bool = False) -> bool:
     """Start a refresh job. A still-running old one is NEVER cancelled:
     cancelling mid-scan kills the browser page and the job dies at ~90%
     forever. 正在扫描时直接复用（返回 False 表示复用/已在进行）。"""
@@ -170,11 +172,12 @@ async def _start_refresh(force: bool = False) -> bool:
     # A retry has its own outcome. Keeping the previous error here makes
     # the UI report failure (and stop waiting) while the new scan is running.
     state.refresh_error = None
-    state.refresh_task = asyncio.create_task(_refresh_when_ready(login))
+    state.refresh_cache_fallback = False
+    state.refresh_task = asyncio.create_task(_refresh_when_ready(login, startup=startup))
     return True
 
 
-async def _refresh_when_ready(login: asyncio.Task | None) -> None:
+async def _refresh_when_ready(login: asyncio.Task | None, *, startup: bool) -> None:
     try:
         # A login could also have started after the refresh was scheduled.
         latest = state.login_task
@@ -191,7 +194,7 @@ async def _refresh_when_ready(login: asyncio.Task | None) -> None:
                 state.refresh_error = state.login_status.get("message") or "登录未完成，未刷新"
             # The login job already scanned using its browser context.
             return
-        await refresh_job(force=state.refresh_force)
+        await refresh_job(force=state.refresh_force, startup=startup)
     finally:
         state.refresh_waiting_for_login = None
 
@@ -202,10 +205,11 @@ async def _refresh_after_login(context) -> None:
         # Let an already running scan finish, then refresh with the new session.
         await asyncio.shield(old)
     state.refresh_error = None
+    state.refresh_cache_fallback = False
     await refresh_job(force=True, context=context)
 
 
-async def refresh_job(force: bool = False, context=None) -> None:
+async def refresh_job(force: bool = False, context=None, *, startup: bool = False) -> None:
     try:
         sc = runner()
         await state.progress.start("verifying_session" if context is None else "collecting_history")
@@ -223,6 +227,11 @@ async def refresh_job(force: bool = False, context=None) -> None:
     except Exception as exc:
         log.exception("refresh failed")
         state.refresh_error = str(exc)
+        if context is None and isinstance(exc, HistoryAssetsUnavailable):
+            state.refresh_error += "可点击「重新登录」，在浏览器中完成验证后读取历史。"
+            if startup and state.last_refresh is not None:
+                state.cached_results = True
+                state.refresh_cache_fallback = True
     finally:
         await state.progress.finish()
 
@@ -344,6 +353,7 @@ async def status():
         "cached_results": state.cached_results,
         "refresh_version": state.refresh_version,
         "refresh_error": state.refresh_error,
+        "refresh_cache_fallback": state.refresh_cache_fallback,
         "filter_stats": state.filter_stats,
         "demo": DEMO_MODE,
         "max_history": config.DEFAULT_MAX_HISTORY,
@@ -372,8 +382,8 @@ async def mods(
 
 
 @app.post("/api/refresh")
-async def refresh(force: bool = False):
-    started = await _start_refresh(force=force)
+async def refresh(force: bool = False, startup: bool = False):
+    started = await _start_refresh(force=force, startup=startup)
     return {"started": started, "reused": not started}
 
 
